@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>Flappy Falcon — WebView (banner-safe)</title>
+  <style>
+    :root{--bottom-reserve:0px}
+    html,body{height:100%;margin:0;padding:0;background:#84d0ff;overflow:hidden;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial}
+    #gameRoot{position:fixed;inset:0;display:block;background:linear-gradient(#bfeaff,#84d0ff)}
+    /* area disponível para o jogo (não fica sob o banner) */
+    #playArea{position:fixed;left:0;right:0;top:0;height:calc(100vh - var(--bottom-reserve));overflow:hidden}
+    canvas{display:block;width:100%;height:100%;touch-action:none;background:transparent}
+    /* UI overlays */
+    .uiScore{position:fixed;left:12px;top:12px;color:#fff;font-weight:800;text-shadow:0 2px 4px rgba(0,0,0,.35);z-index:30}
+    .uiLang{position:fixed;right:12px;top:12px;z-index:30}
+    .uiLang button{background:rgba(255,255,255,.95);border:0;padding:8px 10px;border-radius:8px;font-weight:700}
+    .centerMsg{position:relative;display:flex;align-items:center;justify-content:center;height:100%;z-index:28;pointer-events:none}
+    .panel{background:rgba(0,0,0,.45);color:#fff;padding:12px 16px;border-radius:10px;text-align:center;pointer-events:auto}
+    .fsBtn{position:fixed;right:12px;bottom:12px;z-index:30}
+    .fsBtn button{background:rgba(255,255,255,.95);border:0;padding:8px 10px;border-radius:8px;font-weight:700}
+    /* opcional: mostrar área reservada (debug) */
+    .reserveOverlay{position:fixed;left:0;right:0;bottom:0;height:var(--bottom-reserve);background:rgba(255,0,0,0.06);z-index:29;pointer-events:none;display:none}
+    /* mostrar durante debug via ?debug=1 */
+  </style>
+</head>
+<body>
+  <div id="gameRoot">
+    <div id="playArea">
+      <canvas id="gameCanvas" width="420" height="640"></canvas>
+      <div class="centerMsg" id="centerMsg"><div class="panel" id="panelText">Toque para começar</div></div>
+    </div>
+
+    <div class="uiScore" id="scoreUI">Score: 0 • Best: 0</div>
+    <div class="uiLang"><button id="langToggle">EN</button></div>
+    <div class="fsBtn"><button id="enterFs">Tela Cheia</button></div>
+
+    <div class="reserveOverlay" id="reserveOverlay"></div>
+  </div>
+
+  <script>
+  (function(){
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const playArea = document.getElementById('playArea');
+    const scoreUI = document.getElementById('scoreUI');
+    const centerMsg = document.getElementById('centerMsg');
+    const panelText = document.getElementById('panelText');
+    const langToggle = document.getElementById('langToggle');
+    const enterFsBtn = document.getElementById('enterFs');
+    const reserveOverlay = document.getElementById('reserveOverlay');
+
+    // idioma e textos
+    let lang = (navigator.language||'pt').startsWith('en') ? 'en' : 'pt';
+    const texts = {
+      pt:{start:'Toque para começar', controls:'Toque para voar', gameOver:(s)=>`Game Over\nPontuação: ${s}`, restart:'Recomeçar', score:(s,b)=>`Score: ${s} • Melhor: ${b}`, fs:'Tela Cheia', fsExit:'Sair Tela Cheia'},
+      en:{start:'Tap to start', controls:'Tap to fly', gameOver:(s)=>`Game Over\nScore: ${s}`, restart:'Restart', score:(s,b)=>`Score: ${s} • Best: ${b}`, fs:'Fullscreen', fsExit:'Exit Fullscreen'}
+    };
+    function applyLang(){ panelText.textContent = texts[lang].start; scoreUI.textContent = texts[lang].score(score||0,bestScore||0); langToggle.textContent = lang==='pt' ? 'EN' : 'PT'; enterFsBtn.textContent = texts[lang].fs; }
+    langToggle.addEventListener('click', ()=>{ lang = (lang==='pt') ? 'en' : 'pt'; applyLang(); });
+
+    // fullscreen helpers
+    function isFullscreen(){ return !!(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement); }
+    function requestFullscreen(el){ if(el.requestFullscreen) return el.requestFullscreen(); if(el.webkitRequestFullscreen) return el.webkitRequestFullscreen(); if(el.mozRequestFullScreen) return el.mozRequestFullScreen(); if(el.msRequestFullscreen) return el.msRequestFullscreen(); }
+    function exitFullscreen(){ if(document.exitFullscreen) return document.exitFullscreen(); if(document.webkitExitFullscreen) return document.webkitExitFullscreen(); if(document.mozCancelFullScreen) return document.mozCancelFullScreen(); if(document.msExitFullscreen) return document.msExitFullscreen(); }
+    enterFsBtn.addEventListener('click', ()=>{ if(isFullscreen()) exitFullscreen(); else requestFullscreen(document.documentElement).catch(()=>{}); });
+
+    // ---------- detecta / recebe altura do banner (bottom reserve) ----------
+    // 1) query param ?bottom=NN
+    // 2) window.BOTTOM_BANNER_HEIGHT  (app pode definir antes do load)
+    // 3) fallback: visualViewport difference (pode funcionar em alguns casos)
+    function getBannerReserve(){
+      try{
+        const qp = new URLSearchParams(location.search).get('bottom');
+        if(qp) return Math.max(0, parseInt(qp,10) || 0);
+      }catch(e){}
+      if(typeof window.BOTTOM_BANNER_HEIGHT === 'number') return Math.max(0, Math.round(window.BOTTOM_BANNER_HEIGHT));
+      // fallback: use visualViewport difference (soft keyboard / UI bars)
+      if(window.visualViewport){
+        const diff = Math.max(0, window.innerHeight - window.visualViewport.height);
+        if(diff > 0) return Math.round(diff);
+      }
+      // last-resort guess: difference between innerHeight and clientHeight
+      const diff2 = Math.max(0, window.innerHeight - document.documentElement.clientHeight);
+      return Math.round(diff2);
+    }
+
+    // permite atualização dinâmica (app pode enviar postMessage {bottomReserve:NN})
+    window.addEventListener('message', (ev)=>{
+      if(ev && ev.data && typeof ev.data.bottomReserve !== 'undefined'){
+        applyReserve(Math.max(0, Number(ev.data.bottomReserve) || 0));
+        resizeCanvas();
+      }
+    });
+
+    let bottomReserve = getBannerReserve();
+    function applyReserve(px){
+      bottomReserve = Math.max(0, Math.round(px));
+      document.documentElement.style.setProperty('--bottom-reserve', bottomReserve + 'px');
+      // mostrar overlay de debug quando ?debug=1
+      const debug = new URLSearchParams(location.search).get('debug');
+      if(debug && debug !== '0'){ reserveOverlay.style.display = 'block'; } else { reserveOverlay.style.display = 'none'; }
+      // ajustar playArea height explicitamente
+      playArea.style.height = (window.innerHeight - bottomReserve) + 'px';
+    }
+
+    // ---------- redimensionamento do canvas (usa playArea.clientWidth/Height) ----------
+    let W = 420, H = 640, GROUND_H = 80;
+    function resizeCanvas(){
+      const dpr = Math.max(window.devicePixelRatio||1, 1);
+      const cssW = playArea.clientWidth;
+      const cssH = playArea.clientHeight;
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+      ctx.setTransform(dpr,0,0,dpr,0,0);
+      W = cssW; H = cssH;
+      // recompute ground if needed
+      GROUND_H = Math.min(120, Math.max(56, Math.round(H * 0.12)));
+    }
+
+    // ---------- jogo (igual lógica anterior, mas usa W/H do playArea) ----------
+    const GRAVITY = 0.35; const FLAP = -7.6; const PIPE_W = 80; const PIPE_GAP = 200; const PIPE_INTERVAL = 140;
+    let bird, pipes, frame, state, score, bestScore;
+    function reset(){
+      bird = {x:100, y:Math.max(120, H/2), vy:0, w:40, h:28, rot:0};
+      pipes = [];
+      frame = 0;
+      state = 'idle';
+      score = 0;
+      bestScore = Number(localStorage.getItem('ff_best') || 0);
+      updateScoreUI();
+      panelText.textContent = texts[lang].start;
+      centerMsg.style.display = 'flex';
+    }
+    function startGame(){ if(state === 'playing') return; state='playing'; bird.vy = FLAP/2; centerMsg.style.display = 'none'; }
+    function gameOver(){ state='dead'; centerMsg.style.display = 'flex'; panelText.innerHTML = texts[lang].gameOver(score).replace('\n','<br>') + `<div style="margin-top:8px"><button id="restartBtn">${texts[lang].restart}</button></div>`; const btn = document.getElementById('restartBtn'); if(btn) btn.addEventListener('click', ()=>{ reset(); }); if(score>bestScore){ bestScore=score; localStorage.setItem('ff_best', bestScore); } updateScoreUI(); }
+    function updateScoreUI(){ scoreUI.textContent = texts[lang].score(score||0, bestScore||0); }
+
+    function spawnPipe(){ const variance=40; const gap = PIPE_GAP + Math.floor(Math.random()*variance) - variance/2; const topH = 60 + Math.random()*(H - GROUND_H - gap - 120); pipes.push({x: W + 20, top: topH, gap: gap, passed:false}); }
+    function rectsCollide(r1,r2){ return !(r1.x + r1.w < r2.x || r1.x > r2.x + r2.w || r1.y + r1.h < r2.y || r1.y > r2.y + r2.h); }
+    function birdCollides(){
+      if(bird.y + bird.h/2 >= H - GROUND_H) return true;
+      if(bird.y - bird.h/2 <= 0) return true;
+      for(const p of pipes){
+        const pipeTop = {x:p.x, y:0, w:PIPE_W, h:p.top};
+        const pipeBottom = {x:p.x, y:p.top+p.gap, w:PIPE_W, h:H - GROUND_H - (p.top+p.gap)};
+        const bRect = {x:bird.x-bird.w/2, y:bird.y-bird.h/2, w:bird.w, h:bird.h};
+        if(rectsCollide(bRect, pipeTop) || rectsCollide(bRect, pipeBottom)) return true;
+      }
+      return false;
+    }
+
+    function update(){
+      if(state === 'playing'){
+        frame++;
+        bird.vy += GRAVITY; bird.y += bird.vy; bird.rot = Math.max(-0.6, Math.min(1.2, bird.vy/10));
+        if(frame % PIPE_INTERVAL === 0) spawnPipe();
+        for(const p of pipes) p.x -= 2.2;
+        if(pipes.length && pipes[0].x < -PIPE_W - 40) pipes.shift();
+        for(const p of pipes){ if(!p.passed && p.x + PIPE_W < bird.x){ p.passed = true; score++; updateScoreUI(); } }
+        if(birdCollides()) gameOver();
+      } else if(state === 'idle'){
+        bird.vy = Math.sin(frame/12)*0.6; bird.y += bird.vy; frame++;
+      }
+    }
+
+    function draw(){
+      ctx.clearRect(0,0,W,H);
+      const g = ctx.createLinearGradient(0,0,0,H);
+      g.addColorStop(0,'#bfeaff'); g.addColorStop(1,'#84d0ff'); ctx.fillStyle = g; ctx.fillRect(0,0,W,H - GROUND_H);
+      ctx.beginPath(); ctx.fillStyle = '#ffd36b'; ctx.arc(W-60,60,32,0,Math.PI*2); ctx.fill();
+      for(const p of pipes){ drawPipe(p.x,0,PIPE_W,p.top); drawPipe(p.x,p.top+p.gap,PIPE_W,H - GROUND_H - (p.top+p.gap)); }
+      ctx.fillStyle = '#caa66b'; ctx.fillRect(0,H - GROUND_H,W,GROUND_H);
+      drawFalcon(bird.x,bird.y,bird.rot);
+    }
+
+    function drawFalcon(x,y,rot){
+      ctx.save(); ctx.translate(x,y); ctx.rotate(rot);
+      ctx.fillStyle = '#8b5a2b'; roundRect(ctx,-20,-14,40,28,6,true,false);
+      ctx.beginPath(); ctx.fillStyle = '#a2713a'; ctx.moveTo(-6,0); ctx.quadraticCurveTo(-26,-16,-36,2); ctx.quadraticCurveTo(-26,12,-6,4); ctx.fill();
+      ctx.beginPath(); ctx.fillStyle = '#6b3f1c'; ctx.moveTo(10,8); ctx.lineTo(20,16); ctx.lineTo(6,16); ctx.fill();
+      ctx.beginPath(); ctx.fillStyle = '#d9c7b0'; ctx.arc(8,-6,7,0,Math.PI*2); ctx.fill(); ctx.fillStyle='#e0b24a'; ctx.beginPath(); ctx.moveTo(13,-6); ctx.lineTo(18,-4); ctx.lineTo(13,-2); ctx.fill();
+      ctx.fillStyle='#111'; ctx.beginPath(); ctx.arc(10,-8,2,0,Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+    function roundRect(ctx,x,y,w,h,r,fill,stroke){ if(typeof r==='undefined') r=6; ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); if(fill) ctx.fill(); if(stroke) ctx.stroke(); }
+    function drawPipe(x,y,w,h){ ctx.fillStyle='#2ea03b'; ctx.fillRect(x,y,w,h); ctx.fillStyle='#1f7a2c'; ctx.fillRect(x-6,y+(h>0?h-10:-10),w+12,10); }
+
+    function flap(){ if(state==='idle') startGame(); if(state==='playing'){ bird.vy = FLAP; } if(state==='dead'){ reset(); } }
+
+    // input: captura no playArea (já está acima do banner)
+    playArea.addEventListener('pointerdown', (e)=>{ try{ e.preventDefault(); }catch(_){} flap(); });
+    document.addEventListener('touchstart', (e)=>{ /*passive default handled earlier*/ }, {passive:true});
+
+    // permitir app enviar altura via JS (antes de carregar): window.BOTTOM_BANNER_HEIGHT = 96;
+    applyReserve(getBannerReserve());
+
+    // resize + visualViewport listeners para detectar mudanças
+    function onResize(){
+      applyReserve(getBannerReserve()); // recalcula se possível
+      resizeCanvas();
+    }
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', ()=>{ setTimeout(onResize,120); });
+    if(window.visualViewport){
+      window.visualViewport.addEventListener('resize', onResize);
+      window.visualViewport.addEventListener('scroll', onResize);
+    }
+
+    // game loop
+    function gameLoop(){ update(); draw(); requestAnimationFrame(gameLoop); }
+
+    // init
+    resizeCanvas(); reset(); applyLang(); requestAnimationFrame(()=>{ gameLoop(); });
+
+    // escuta mensagens JS do app (ex: via evaluateJavascript ou postMessage)
+    // Ex.: app pode executar -> webView.evaluateJavascript("window.postMessage({bottomReserve:96});", null);
+    window.addEventListener('message', (ev)=>{ if(ev && ev.data && typeof ev.data.bottomReserve !== 'undefined'){ applyReserve(ev.data.bottomReserve); resizeCanvas(); } });
+
+    // também aceita if app sets window.BOTTOM_BANNER_HEIGHT at any time:
+    // ex: window.BOTTOM_BANNER_HEIGHT = 96; resizeCanvas(); reset();
+    // (app can execute that JS before or after loading).
+    // Friendly label update for fullscreen:
+    document.addEventListener('fullscreenchange', ()=>{ enterFsBtn.textContent = isFullscreen()? texts[lang].fsExit : texts[lang].fs; });
+
+  })();
+  </script>
+</body>
+</html>
